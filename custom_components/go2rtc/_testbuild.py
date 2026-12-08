@@ -16,16 +16,14 @@ Home Assistant ships. Delete each once it is released:
    Until go2rtc escapes the name, replace unsafe characters instead of
    percent-encoding them, so names never contain "%".
 
-3. camera: Camera.webrtc_source() and CameraWebRTCProvider.
-   async_get_stream_source() (proposed with the go2rtc changes in this build).
-   A camera whose only source is native to go2rtc (HomeKit Controller's
-   homekit://) gets live view through its WebRTC provider, and HLS through
-   the provider's RTSP restream, offered only when the provider can restream
-   it and set up again for a cached stream. Core's camera integration can't
-   be replaced by a custom copy, so these few functions are patched in here.
+3. camera: Camera.webrtc_source() (proposed with the go2rtc changes in this
+   build, home-assistant/core#194065). A camera whose only source is native
+   to go2rtc (HomeKit Controller's homekit://) gets live view through its
+   WebRTC provider. It has no stream_source, so no HLS: media players get it
+   through the MJPEG proxy. Core's camera integration can't be replaced by a
+   custom copy, so these few functions are patched in here.
 """
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -43,10 +41,7 @@ from homeassistant.components.camera import (
     media_source as camera_media_source,
     webrtc as camera_webrtc,
 )
-from homeassistant.components.camera.const import (
-    CAMERA_STREAM_SOURCE_TIMEOUT,
-    StreamType,
-)
+from homeassistant.components.camera.const import StreamType
 from homeassistant.core import HomeAssistant
 
 from . import util
@@ -73,7 +68,7 @@ def _get_camera_identifier(camera: Camera) -> str:
 util.get_camera_identifier = _get_camera_identifier
 
 
-# 3. Camera WebRTC source and provider restream (stand-in, see above)
+# 3. Camera WebRTC source (stand-in, see above)
 
 if not hasattr(Camera, "webrtc_source"):
 
@@ -96,100 +91,16 @@ if not hasattr(Camera, "webrtc_source"):
     camera_webrtc.async_get_supported_provider = _async_get_supported_provider
     camera_entity.async_get_supported_provider = _async_get_supported_provider
 
-def _has_own_webrtc_source(camera: Camera) -> bool:
-    return getattr(camera.webrtc_source, "__func__", None) is not Camera.webrtc_source  # type: ignore[attr-defined]
+    def _has_own_webrtc_source(camera: Camera) -> bool:
+        return getattr(camera.webrtc_source, "__func__", None) is not Camera.webrtc_source  # type: ignore[attr-defined]
 
-
-if not hasattr(CameraWebRTCProvider, "async_get_stream_source"):
-
-    def _provider_supports_stream_source(self: Any, camera: Camera) -> bool:
-        return False
-
-    async def _provider_stream_source(self: Any, camera: Camera) -> str | None:
-        return None
-
-    CameraWebRTCProvider.async_supports_stream_source = _provider_supports_stream_source  # type: ignore[attr-defined]
-
-    def _provider_refresh_stream_source(self: Any, camera: Camera) -> None:
-        return None
-
-    CameraWebRTCProvider.async_refresh_stream_source = _provider_refresh_stream_source  # type: ignore[attr-defined]
-
-    def _webrtc_source_changed(self: Camera) -> None:
-        if self.webrtc_provider is not None:
-            self.webrtc_provider.async_refresh_stream_source(self)  # type: ignore[attr-defined]
-        else:
-            # Without a source earlier, no provider was picked
-            self.hass.async_create_task(
-                self.async_refresh_providers(), f"{self.entity_id} refresh providers"
-            )
-
-    Camera.async_webrtc_source_changed = _webrtc_source_changed  # type: ignore[attr-defined]
-    CameraWebRTCProvider.async_get_stream_source = _provider_stream_source  # type: ignore[attr-defined]
-
-    _create_stream = Camera.async_create_stream
-
-    async def _async_provider_stream_source(camera: Camera) -> str | None:
-        # Only for a camera with its own webrtc_source, as for others a missing
-        # stream_source means the camera has no stream right now
-        if camera.webrtc_provider is None or not _has_own_webrtc_source(camera):
-            return None
-        async with asyncio.timeout(CAMERA_STREAM_SOURCE_TIMEOUT):
-            return await camera.webrtc_provider.async_get_stream_source(camera)  # type: ignore[attr-defined]
-
-    async def _async_create_stream(self: Camera) -> Any:
-        if self.stream is not None:
-            if getattr(self, "_testbuild_provider_stream", False):
-                # The camera may have a source of its own by now. If not, the
-                # provider may have lost the restream, e.g. when its server
-                # restarted, so let it set the restream up again
-                if source := await type(self).stream_source(self):
-                    self._testbuild_provider_stream = False  # type: ignore[attr-defined]
-                elif not (source := await _async_provider_stream_source(self)):
-                    # Ends the outputs as when they go idle, so a recording
-                    # finishes, but keeps the stream: a preloaded worker keeps
-                    # running, so it resumes with the restream later
-                    for output in list(self.stream.outputs().values()):
-                        await self.stream.remove_provider(output)
-                    await self.stream.stop()
-                    return None
-                if source != self.stream.source:
-                    self.stream.update_source(source)
-            return await _create_stream(self)
-        if await type(self).stream_source(self) is None and (
-            source := await _async_provider_stream_source(self)
-        ):
-
-            async def _source() -> str:
-                return source
-
-            # Only for this call: the camera's own stream_source stays None
-            self.stream_source = _source  # type: ignore[method-assign]
-            try:
-                stream = await _create_stream(self)
-            finally:
-                del self.stream_source
-            self._testbuild_provider_stream = stream is not None  # type: ignore[attr-defined]
-            return stream
-        return await _create_stream(self)
-
-    Camera.async_create_stream = _async_create_stream  # type: ignore[method-assign]
-
-    # HLS only with a source FFmpeg can open. Only HomeKit Controller uses its
+    # No HLS without a source FFmpeg can open. Only HomeKit Controller uses its
     # own webrtc_source here, and it never has a stream_source.
     _camera_capabilities = Camera.camera_capabilities.fget  # type: ignore[attr-defined]
 
     def _capabilities(self: Camera) -> Any:
         capabilities = _camera_capabilities(self)
-        if (
-            _has_own_webrtc_source(self)
-            and StreamType.HLS in capabilities.frontend_stream_types
-            and (
-                self.webrtc_provider is None
-                or "stream" not in self.hass.config.components
-                or not self.webrtc_provider.async_supports_stream_source(self)  # type: ignore[attr-defined]
-            )
-        ):
+        if _has_own_webrtc_source(self):
             capabilities.frontend_stream_types.discard(StreamType.HLS)
         return capabilities
 
