@@ -62,3 +62,8 @@ async def check_client():
 with TemporaryDirectory() as tmp:
     check_config(Path(tmp))
 asyncio.run(check_client())
+
+from custom_components.go2rtc.diagnostics import _binaries
+report = _binaries()
+print("Core image binary fingerprints", report["ffmpeg_sha256"], report["libavcodec_sha256"])
+assert report["ffmpeg_sha256"]

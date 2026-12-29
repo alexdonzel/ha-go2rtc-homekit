@@ -93,6 +93,7 @@ jobs:
               go build -ldflags "-s -w" -trimpath -o "../bin/$machine/go2rtc")
           done
           ./build/bin/x86_64/go2rtc -version
+          sha256sum build/bin/*/go2rtc
 
       - name: Package
         if: steps.build.outputs.changed == 'true'
