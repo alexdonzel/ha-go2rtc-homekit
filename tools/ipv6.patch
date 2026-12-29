@@ -29,20 +29,18 @@ diff --git a/internal/hass/hass_test.go b/internal/hass/hass_test.go
 new file mode 100644
 --- /dev/null
 +++ b/internal/hass/hass_test.go
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,24 @@
 +package hass
 +
 +import (
 +	"os"
 +	"path/filepath"
 +	"testing"
-+
-+	"github.com/stretchr/testify/require"
 +)
 +
 +func TestImportHomeKitAddress(t *testing.T) {
 +	dir := t.TempDir()
-+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".storage"), 0o755))
++	if err := os.Mkdir(filepath.Join(dir, ".storage"), 0o755); err != nil { t.Fatal(err) }
 +
 +	entry := func(title, ip string) string {
 +		return `{"domain":"homekit_controller","title":"` + title + `","data":{
@@ -50,11 +48,11 @@ new file mode 100644
 +			"AccessoryLTPK":"aa","iOSPairingId":"id","iOSDeviceLTSK":"bb","iOSDeviceLTPK":"cc"}}`
 +	}
 +	config := `{"data":{"entries":[` + entry("v4", "192.168.1.50") + `,` + entry("v6", "fd00::60") + `]}}`
-+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".storage/core.config_entries"), []byte(config), 0o644))
++	if err := os.WriteFile(filepath.Join(dir, ".storage/core.config_entries"), []byte(config), 0o644); err != nil { t.Fatal(err) }
 +
-+	require.NoError(t, importConfig(dir))
-+	require.Equal(t, "homekit://192.168.1.50:51826?client_id=id&client_private=bbcc&device_id=AA:BB&device_public=aa", entities["v4"])
-+	require.Equal(t, "homekit://[fd00::60]:51826?client_id=id&client_private=bbcc&device_id=AA:BB&device_public=aa", entities["v6"])
++	if err := importConfig(dir); err != nil { t.Fatal(err) }
++	if got := entities["v4"]; got != "homekit://192.168.1.50:51826?client_id=id&client_private=bbcc&device_id=AA:BB&device_public=aa" { t.Errorf("unexpected address: %s", got) }
++	if got := entities["v6"]; got != "homekit://[fd00::60]:51826?client_id=id&client_private=bbcc&device_id=AA:BB&device_public=aa" { t.Errorf("unexpected address: %s", got) }
 +}
 diff --git a/pkg/hap/client.go b/pkg/hap/client.go
 --- a/pkg/hap/client.go
@@ -82,9 +80,9 @@ diff --git a/pkg/hap/client.go b/pkg/hap/client.go
 diff --git a/pkg/hap/client_test.go b/pkg/hap/client_test.go
 --- a/pkg/hap/client_test.go
 +++ b/pkg/hap/client_test.go
-@@ -47,3 +47,16 @@ func TestGetAccessoriesChunked(t *testing.T) {
- 	_, err = c.GetAccessories()
- 	require.Nil(t, err)
+@@ -61,3 +61,16 @@
+ 		})
+ 	}
  }
 +
 +func TestDeviceHost(t *testing.T) {
@@ -96,7 +94,7 @@ diff --git a/pkg/hap/client_test.go b/pkg/hap/client_test.go
 +	}
 +	for _, test := range tests {
 +		c := &Client{DeviceAddress: test.address}
-+		require.Equal(t, test.host, c.DeviceHost(), test.address)
++		if got := c.DeviceHost(); got != test.host { t.Errorf("%s: got %q, want %q", test.address, got, test.host) }
 +	}
 +}
 diff --git a/pkg/mdns/client.go b/pkg/mdns/client.go
@@ -154,9 +152,9 @@ diff --git a/pkg/mdns/client_test.go b/pkg/mdns/client_test.go
 +
 +func TestServiceEntryAddr(t *testing.T) {
 +	entry := &ServiceEntry{IP: net.ParseIP("192.168.1.50"), Port: 51826}
-+	require.Equal(t, "192.168.1.50:51826", entry.Addr())
++	if got := entry.Addr(); got != "192.168.1.50:51826" { t.Errorf("unexpected address: %s", got) }
 +
 +	// IPv6 addresses need brackets to be dialable
 +	entry = &ServiceEntry{IP: net.ParseIP("fd00::60"), Port: 51827}
-+	require.Equal(t, "[fd00::60]:51827", entry.Addr())
++	if got := entry.Addr(); got != "[fd00::60]:51827" { t.Errorf("unexpected address: %s", got) }
 +}
