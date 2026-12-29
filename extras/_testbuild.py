@@ -24,7 +24,17 @@ Home Assistant ships. Delete each once it is released:
    custom copy, so these few functions are patched in here.
 """
 
+from __future__ import annotations
+
 import json
+import logging
+from collections.abc import Mapping
+from typing import Literal
+
+from aiohttp import ClientError, ClientResponse, ClientResponseError, ClientTimeout, RequestInfo
+from aiohttp.client import _RequestOptions
+from multidict import CIMultiDict, CIMultiDictProxy
+from mashumaro.mixins.dict import DataClassDictMixin
 import os
 from pathlib import Path
 import platform
@@ -45,6 +55,54 @@ from homeassistant.components.camera.const import StreamType
 from homeassistant.core import HomeAssistant
 
 from . import util
+
+_LOGGER = logging.getLogger(__name__)
+
+
+# Test-only copy of _BaseClient.request from python-go2rtc-client #436.
+async def _request(
+    self,
+    method: Literal["GET", "PUT", "POST", "DELETE"],
+    path: str,
+    *,
+    params: Mapping[str, Any] | None = None,
+    data: DataClassDictMixin | dict[str, Any] | None = None,
+) -> ClientResponse:
+    """Make a request to the server."""
+    url = self._base_url.with_path(path)
+    _LOGGER.debug("request[%s] %s", method, url)
+    if isinstance(data, DataClassDictMixin):
+        data = data.to_dict()
+    kwargs = _RequestOptions(timeout=ClientTimeout(total=10))
+    if params:
+        kwargs["params"] = params
+    if data:
+        kwargs["json"] = data
+    try:
+        resp = await self._session.request(method, url, **kwargs)
+    except ClientError as err:
+        msg = f"Server communication failure: {err}"
+        raise ClientError(msg) from err
+
+    try:
+        resp.raise_for_status()
+    except ClientResponseError as err:
+        # The query can hold stream sources with credentials, and the
+        # headers hold the server's credentials, so keep both out of the error
+        request_info = RequestInfo(
+            url, method, CIMultiDictProxy(CIMultiDict()), url
+        )
+        raise ClientResponseError(
+            request_info,
+            err.history,
+            status=err.status,
+            message=err.message,
+            headers=err.headers,
+        ) from None
+    return resp
+
+
+go2rtc_rest._BaseClient.request = _request
 
 
 def _producer_pre_deserialize(cls: type, d: dict[Any, Any]) -> dict[Any, Any]:
@@ -144,14 +202,7 @@ if not hasattr(Camera, "webrtc_source"):
     camera_media_source.CameraMediaSource.async_browse_media = _async_browse_media  # type: ignore[method-assign]
 
 
-# Talk-back to AAC-ELD-only HomeKit cameras (e.g. Aqara G410) goes through a
-# go2rtc transcoder: an AAC-ELD encoder writing LOAS (eld-enc --loas, from the
-# separate ha-fdk-aac-eld package), named in go2rtc's config. go2rtc uses it
-# automatically when a microphone's codec matches nothing the camera takes.
-# It needs the go2rtc build shipped in bin/<machine>/ of this test build. Both
-# are optional: without them cameras stream without talk-back (or with Opus
-# talk-back, if the camera supports Opus).
-
+# Only opt into AAC-ELD when the installed encoder advertises NUT support.
 _COMPONENTS = Path(__file__).parent.parent
 
 
@@ -173,17 +224,26 @@ def bundled_go2rtc() -> str | None:
     return _executable(Path(__file__).parent / "bin" / platform.machine() / "go2rtc")
 
 
-def _encoder() -> str | None:
+def encoder_config() -> tuple[str, str]:
+    """Return the additional exec allow-list entry and matching transcoder."""
+    package = _COMPONENTS / "fdk_aac_eld"
     if bundled_go2rtc() is None:
-        return None
-    return _executable(
-        _COMPONENTS / "fdk_aac_eld" / "bin" / platform.machine() / "eld-enc"
+        return "", ""
+    try:
+        manifest = json.loads((package / "manifest.json").read_text())
+        version = tuple(int(part) for part in manifest["version"].split("."))
+        if manifest["domain"] != "fdk_aac_eld" or version < (3, 0, 0, 3):
+            return "", ""
+        path = package / "bin" / platform.machine() / "eld-enc"
+        if path.resolve() != path or any(c in str(path) for c in " #\t\r\n\"'\\"):
+            return "", ""
+        encoder = _executable(path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "", ""
+    if not encoder:
+        return "", ""
+    source = f"{encoder} --nut#output=eld/16000/1"
+    return (
+        f"\n    - {json.dumps(encoder)}",
+        f"\ntranscode:\n  doorbell_eld: {json.dumps(source)}\n",
     )
-
-
-def transcode_config() -> str:
-    """Return go2rtc config naming the AAC-ELD transcoder, or "" without it."""
-    if (encoder := _encoder()) is None:
-        return ""
-    source = f"{encoder} -r 16000 -f 480 --loas#audio=pcml/16000#output=eld/16000"
-    return f"\ntranscode:\n  eld: {json.dumps(source)}\n"
