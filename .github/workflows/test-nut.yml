@@ -1,0 +1,32 @@
+name: Check HomeKit test build
+on:
+  push:
+    branches: ['test/homekit-nut-*']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install orjson voluptuous
+      - run: python tools/build.py --tag 2026.12.4 --build 2
+      - run: python -m compileall -q custom_components
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+      - run: |
+          read -r repo ref < go2rtc.ref
+          git clone --quiet --filter=blob:none "https://github.com/$repo" build/go2rtc
+          git -C build/go2rtc checkout --quiet "$ref"
+          git -C build/go2rtc apply ../../tools/ipv6.patch
+          cd build/go2rtc
+          go test ./...
+          CGO_ENABLED=0 go build -o ../go2rtc-test
+          ../go2rtc-test -version
+      - run: |
+          docker run --rm --network none -v "$PWD:/work:ro" -w /work --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.4 -m tools.test_managed

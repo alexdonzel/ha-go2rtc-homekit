@@ -1,0 +1,162 @@
+diff --git a/internal/hass/hass.go b/internal/hass/hass.go
+--- a/internal/hass/hass.go
++++ b/internal/hass/hass.go
+@@ -4,9 +4,11 @@ import (
+ 	"bytes"
+ 	"encoding/json"
+ 	"fmt"
++	"net"
+ 	"net/http"
+ 	"os"
+ 	"path"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 
+@@ -151,8 +153,9 @@ func importConfig(config string) error {
+ 				continue
+ 			}
+ 			entities[entrie.Title] = fmt.Sprintf(
+-				"homekit://%s:%d?client_id=%s&client_private=%s%s&device_id=%s&device_public=%s",
+-				data.DeviceHost, data.DevicePort,
++				"homekit://%s?client_id=%s&client_private=%s%s&device_id=%s&device_public=%s",
++				// JoinHostPort adds the brackets an IPv6 address needs
++				net.JoinHostPort(data.DeviceHost, strconv.Itoa(int(data.DevicePort))),
+ 				data.ClientID, data.ClientPrivate, data.ClientPublic,
+ 				data.DeviceID, data.DevicePublic,
+ 			)
+diff --git a/internal/hass/hass_test.go b/internal/hass/hass_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/hass/hass_test.go
+@@ -0,0 +1,26 @@
++package hass
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestImportHomeKitAddress(t *testing.T) {
++	dir := t.TempDir()
++	require.NoError(t, os.Mkdir(filepath.Join(dir, ".storage"), 0o755))
++
++	entry := func(title, ip string) string {
++		return `{"domain":"homekit_controller","title":"` + title + `","data":{
++			"AccessoryIP":"` + ip + `","AccessoryPort":51826,"AccessoryPairingID":"AA:BB",
++			"AccessoryLTPK":"aa","iOSPairingId":"id","iOSDeviceLTSK":"bb","iOSDeviceLTPK":"cc"}}`
++	}
++	config := `{"data":{"entries":[` + entry("v4", "192.168.1.50") + `,` + entry("v6", "fd00::60") + `]}}`
++	require.NoError(t, os.WriteFile(filepath.Join(dir, ".storage/core.config_entries"), []byte(config), 0o644))
++
++	require.NoError(t, importConfig(dir))
++	require.Equal(t, "homekit://192.168.1.50:51826?client_id=id&client_private=bbcc&device_id=AA:BB&device_public=aa", entities["v4"])
++	require.Equal(t, "homekit://[fd00::60]:51826?client_id=id&client_private=bbcc&device_id=AA:BB&device_public=aa", entities["v6"])
++}
+diff --git a/pkg/hap/client.go b/pkg/hap/client.go
+--- a/pkg/hap/client.go
++++ b/pkg/hap/client.go
+@@ -11,7 +11,6 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"net/url"
+-	"strings"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/hap/chacha20poly1305"
+@@ -79,8 +78,9 @@ func (c *Client) URL() string {
+ }
+ 
+ func (c *Client) DeviceHost() string {
+-	if i := strings.IndexByte(c.DeviceAddress, ':'); i > 0 {
+-		return c.DeviceAddress[:i]
++	// SplitHostPort also handles IPv6 addresses like [fd00::1]:51826
++	if host, _, err := net.SplitHostPort(c.DeviceAddress); err == nil {
++		return host
+ 	}
+ 	return c.DeviceAddress
+ }
+diff --git a/pkg/hap/client_test.go b/pkg/hap/client_test.go
+--- a/pkg/hap/client_test.go
++++ b/pkg/hap/client_test.go
+@@ -47,3 +47,16 @@ func TestGetAccessoriesChunked(t *testing.T) {
+ 	_, err = c.GetAccessories()
+ 	require.Nil(t, err)
+ }
++
++func TestDeviceHost(t *testing.T) {
++	tests := []struct{ address, host string }{
++		{"192.168.1.50:51826", "192.168.1.50"},
++		{"[fd00::60]:51827", "fd00::60"},
++		{"[fe80::1%eth0]:51826", "fe80::1%eth0"},
++		{"192.168.1.50", "192.168.1.50"}, // no port
++	}
++	for _, test := range tests {
++		c := &Client{DeviceAddress: test.address}
++		require.Equal(t, test.host, c.DeviceHost(), test.address)
++	}
++}
+diff --git a/pkg/mdns/client.go b/pkg/mdns/client.go
+--- a/pkg/mdns/client.go
++++ b/pkg/mdns/client.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net"
++	"strconv"
+ 	"strings"
+ 	"syscall"
+ 	"time"
+@@ -46,7 +47,7 @@ func (e *ServiceEntry) Complete() bool {
+ }
+ 
+ func (e *ServiceEntry) Addr() string {
+-	return fmt.Sprintf("%s:%d", e.IP, e.Port)
++	return net.JoinHostPort(e.IP.String(), strconv.Itoa(int(e.Port)))
+ }
+ 
+ func (e *ServiceEntry) Host(service string) string {
+@@ -115,15 +116,22 @@ func Discovery(service string, onentry func(*ServiceEntry) bool) error {
+ 
+ // Query - direct Discovery request on device IP-address. Works even over VPN.
+ func Query(host, service string) (entry *ServiceEntry, err error) {
+-	conn, err := net.ListenPacket("udp4", ":0") // shouldn't use ":5353"
++	ip := net.ParseIP(host)
++
++	network := "udp4"
++	if ip != nil && ip.To4() == nil {
++		network = "udp6"
++	}
++
++	conn, err := net.ListenPacket(network, ":0") // shouldn't use ":5353"
+ 	if err != nil {
+ 		return
+ 	}
+ 
+ 	br := Browser{
+ 		Service: service,
+ 		Addr: &net.UDPAddr{
+-			IP:   net.ParseIP(host),
++			IP:   ip,
+ 			Port: 5353,
+ 		},
+ 		Recv:        conn,
+diff --git a/pkg/mdns/client_test.go b/pkg/mdns/client_test.go
+--- a/pkg/mdns/client_test.go
++++ b/pkg/mdns/client_test.go
+@@ -229,3 +229,12 @@ func (c *dnsTestPackets) WriteTo(buf []byte, _ net.Addr) (int, error) {
+ }
+ 
+ func (c *dnsTestPackets) SetDeadline(time.Time) error { return nil }
++
++func TestServiceEntryAddr(t *testing.T) {
++	entry := &ServiceEntry{IP: net.ParseIP("192.168.1.50"), Port: 51826}
++	require.Equal(t, "192.168.1.50:51826", entry.Addr())
++
++	// IPv6 addresses need brackets to be dialable
++	entry = &ServiceEntry{IP: net.ParseIP("fd00::60"), Port: 51827}
++	require.Equal(t, "[fd00::60]:51827", entry.Addr())
++}
