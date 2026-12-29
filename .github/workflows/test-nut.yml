@@ -15,6 +15,13 @@ jobs:
       - run: pip install orjson voluptuous
       - run: python tools/build.py --tag 2026.12.4 --build 2
       - run: python -m compileall -q custom_components
+      - run: |
+          docker run --rm --network none -v "$PWD:/work:ro" -w /work --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.4 -m tools.test_managed
+          docker run --rm --network none --entrypoint ffmpeg ghcr.io/home-assistant/home-assistant:2026.12.4 -version
+  go:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
@@ -28,5 +35,3 @@ jobs:
           go test ./...
           CGO_ENABLED=0 go build -o ../go2rtc-test
           ../go2rtc-test -version
-      - run: |
-          docker run --rm --network none -v "$PWD:/work:ro" -w /work --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.4 -m tools.test_managed
