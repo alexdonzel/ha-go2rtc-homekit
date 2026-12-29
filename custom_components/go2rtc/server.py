@@ -45,10 +45,10 @@ api:
   password: {password}
 
 # ffmpeg needs the exec module
-# Restrict execution to only ffmpeg binary
+# Permit only ffmpeg and the optional, explicitly configured encoder
 exec:
   allow_paths:
-    - ffmpeg
+    - ffmpeg{encoder_path}
 
 rtsp:
   listen: "127.0.0.1:18554"
@@ -62,7 +62,7 @@ _APP_MODULES = (
     "api",
     "exec",  # Execution module for ffmpeg
     "ffmpeg",
-    "homekit",  # homekit:// stream source for HomeKit cameras
+    "homekit",  # homekit:// sources from HomeKit Controller
     "http",
     "mjpeg",
     "onvif",
@@ -163,8 +163,10 @@ def _create_temp_file(
     with NamedTemporaryFile(
         prefix="go2rtc_", suffix=".yaml", dir=working_dir, delete=False
     ) as file:
+        encoder_path, transcode = ("", "") if enable_ui else _testbuild.encoder_config()
         file.write(
             _GO2RTC_CONFIG_FORMAT.format(
+                encoder_path=encoder_path,
                 listen_config=listen_config,
                 unix_socket=get_go2rtc_unix_socket_path(working_dir),
                 app_modules=_format_list_for_yaml(app_modules),
@@ -173,8 +175,7 @@ def _create_temp_file(
                 password=password,
             ).encode()
         )
-        # TEST BUILD ONLY: talk-back transcoder, see _testbuild.py
-        file.write(_testbuild.transcode_config().encode())
+        file.write(transcode.encode())
         return file.name
 
 
